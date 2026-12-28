@@ -1,0 +1,109 @@
+name: 💬 Comment on the pull request
+
+on:
+  workflow_run:
+    workflows:
+      - 📝 Check Conventional Commit
+      - ✨ Check Conventional Commit Title
+    types:
+      - completed
+
+permissions:
+  actions: read
+  pull-requests: write
+
+jobs:
+  comment:
+    runs-on: ubuntu-latest
+    if: github.event.workflow_run.event == 'pull_request'
+    steps:
+      - name: Check whether lint produced a result
+        id: lint-result
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const run = context.payload.workflow_run
+            const lintJob = {
+              '📝 Check Conventional Commit': 'commitlint',
+              '✨ Check Conventional Commit Title': 'lint-title',
+            }[run.name]
+            if (lintJob) {
+              const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                run_id: run.id,
+                attempt_number: run.run_attempt,
+              })
+              if (jobs.some(job => job.name === lintJob && job.conclusion === 'skipped')) {
+                core.setOutput('enabled', 'false')
+                return
+              }
+            }
+            core.setOutput('enabled', 'true')
+
+      - name: 📥 Download artifact
+        if: steps.lint-result.outputs.enabled == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: 💬 Add a comment
+        if: steps.lint-result.outputs.enabled == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const run = context.payload.workflow_run;
+            const markerLabel = {
+              '.github/workflows/commitlint.yml': 'Commitlint',
+              '.github/workflows/pull-request-title-lint.yml': 'Lint-Title',
+            }[run.path];
+            if (!markerLabel || !run.head_repository?.owner?.login) return;
+
+            const repo = context.repo;
+            const marker = `<!-- generated-comment [${markerLabel}](https://github.com/${repo.owner}/${repo.repo}/.github/workflows/commitlint.yml) -->`;
+            const prNumber = fs.readFileSync('pr_number/pr_number.txt', 'utf8').trim();
+            const comment = fs.readFileSync('comment/comment.txt', 'utf8');
+            if (!/^[1-9][0-9]*$/.test(prNumber) || !comment.trimEnd().endsWith(marker)) return;
+
+            // workflow_run.pull_requests may be empty for fork runs.
+            // Check the actual current PR head before using a result artifact.
+            const candidates = await github.paginate(github.rest.pulls.list, {
+              ...repo,
+              state: 'open',
+              head: `${run.head_repository.owner.login}:${run.head_branch}`,
+            });
+            const associated = new Set((run.pull_requests || []).map(pr => pr.number));
+            const matches = candidates.filter(pr =>
+              pr.head.repo?.id === run.head_repository.id &&
+              pr.head.ref === run.head_branch &&
+              pr.head.sha === run.head_sha &&
+              (!associated.size || associated.has(pr.number))
+            );
+            if (matches.length !== 1 || String(matches[0].number) !== prNumber) {
+              core.info('Lint result no longer matches a unique open pull request.');
+              return;
+            }
+            const issue_number = matches[0].number;
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...repo,
+              issue_number,
+            });
+            const oldComment = comments.findLast(c =>
+              c.user?.login === 'github-actions[bot]' && c.body?.trimEnd().endsWith(marker)
+            );
+            if (oldComment) {
+              await github.rest.issues.updateComment({
+                ...repo,
+                comment_id: oldComment.id,
+                body: comment,
+              });
+            } else if (run.conclusion === 'failure') {
+              await github.rest.issues.createComment({
+                ...repo,
+                issue_number,
+                body: comment,
+              });
+            }
