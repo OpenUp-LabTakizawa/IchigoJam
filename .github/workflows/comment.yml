@@ -5,7 +5,6 @@ on:
     workflows:
       - 📝 Check Conventional Commit
       - ✨ Check Conventional Commit Title
-      - 🧪 Test
     types:
       - completed
 
@@ -52,38 +51,59 @@ jobs:
       - name: 💬 Add a comment
         if: steps.lint-result.outputs.enabled == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
-          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
         with:
           script: |
             const fs = require('fs');
+            const run = context.payload.workflow_run;
+            const markerLabel = {
+              '.github/workflows/commitlint.yml': 'Commitlint',
+              '.github/workflows/pull-request-title-lint.yml': 'Lint-Title',
+            }[run.path];
+            if (!markerLabel || !run.head_repository?.owner?.login) return;
 
-            const prNumber = fs.readFileSync('pr_number/pr_number.txt', 'utf8').replace(/[^0-9]/g, '');
+            const repo = context.repo;
+            const marker = `<!-- generated-comment [${markerLabel}](https://github.com/${repo.owner}/${repo.repo}/.github/workflows/commitlint.yml) -->`;
+            const prNumber = fs.readFileSync('pr_number/pr_number.txt', 'utf8').trim();
             const comment = fs.readFileSync('comment/comment.txt', 'utf8');
+            if (!/^[1-9][0-9]*$/.test(prNumber) || !comment.trimEnd().endsWith(marker)) return;
 
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: prNumber,
-            })
-            const oldComment = comments.find(c => {
-              return c.user.type === 'Bot' && c.body.includes(process.env.WORKFLOW_NAME)
-            })
-            const shouldComment = oldComment || process.env.CONCLUSION === 'failure'
-            if (!shouldComment) return
-
-            if (oldComment) {
-              await github.rest.issues.deleteComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: oldComment.id,
-              })
+            // workflow_run.pull_requests may be empty for fork runs.
+            // Check the actual current PR head before using a result artifact.
+            const candidates = await github.paginate(github.rest.pulls.list, {
+              ...repo,
+              state: 'open',
+              head: `${run.head_repository.owner.login}:${run.head_branch}`,
+            });
+            const associated = new Set((run.pull_requests || []).map(pr => pr.number));
+            const matches = candidates.filter(pr =>
+              pr.head.repo?.id === run.head_repository.id &&
+              pr.head.ref === run.head_branch &&
+              pr.head.sha === run.head_sha &&
+              (!associated.size || associated.has(pr.number))
+            );
+            if (matches.length !== 1 || String(matches[0].number) !== prNumber) {
+              core.info('Lint result no longer matches a unique open pull request.');
+              return;
             }
+            const issue_number = matches[0].number;
 
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: prNumber,
-              body: comment
-            })
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...repo,
+              issue_number,
+            });
+            const oldComment = comments.findLast(c =>
+              c.user?.login === 'github-actions[bot]' && c.body?.trimEnd().endsWith(marker)
+            );
+            if (oldComment) {
+              await github.rest.issues.updateComment({
+                ...repo,
+                comment_id: oldComment.id,
+                body: comment,
+              });
+            } else if (run.conclusion === 'failure') {
+              await github.rest.issues.createComment({
+                ...repo,
+                issue_number,
+                body: comment,
+              });
+            }
