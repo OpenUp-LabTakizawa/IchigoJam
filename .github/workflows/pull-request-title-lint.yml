@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   lint-title:
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     outputs:
       is_success: ${{ steps.commitlint.outputs.is_success }}
@@ -58,7 +59,7 @@ jobs:
   upload:
     runs-on: ubuntu-latest
     needs: lint-title
-    if: success() || failure()
+    if: (success() || failure()) && github.event.pull_request.user.login != 'dependabot[bot]'
 
     steps:
       - name: ❌ Create test failed comment
