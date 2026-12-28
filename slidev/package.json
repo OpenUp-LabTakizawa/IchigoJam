@@ -13,5 +13,8 @@
     "@slidev/theme-default": "^0.25.0",
     "@slidev/theme-seriph": "^0.25.0",
     "vue": "^3.5.48"
+  },
+  "devDependencies": {
+    "@slidev/addon-comark": "^53.5.2"
   }
 }
